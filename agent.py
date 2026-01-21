@@ -187,11 +187,21 @@ class AgentManager:
         strategies = {}
         logs = {}
         
-        # 0. Update Agent Modes based on Global Efficiency (Dynamic Switching)
-        if self.daily_income_mean and self.daily_hours_mean and self.daily_hours_mean[-1] > 0:
-            global_eff = self.daily_income_mean[-1] / self.daily_hours_mean[-1]
-            for agent in self.riders.values():
-                agent.update_mode(global_eff)
+        # 0. Update Agent Modes based on Income Ranking (The "20% Rule")
+        # Logic: Only bottom 20% of riders (struggling) seek "Reasoning" (LLM help).
+        # Top 80% rely on "Memory" (Experience).
+        
+        # Sort riders by last_income (ascending)
+        sorted_riders = sorted(self.riders.values(), key=lambda x: x.last_income)
+        cutoff_idx = int(self.n_riders * 0.2)
+        
+        # Bottom 20% -> Reasoning
+        for agent in sorted_riders[:cutoff_idx]:
+            agent.mode = 'reasoning_driven'
+            
+        # Top 80% -> Memory
+        for agent in sorted_riders[cutoff_idx:]:
+            agent.mode = 'memory_driven'
 
         # 1. Global Context (LLM) - Only if in reasoning mode or for hybrid context
         global_probs = {}
@@ -336,7 +346,34 @@ class AgentManager:
         text = re.sub(r'^```\s*', '', text, flags=re.MULTILINE)
         text = re.sub(r'```$', '', text, flags=re.MULTILINE)
         
-        # Try to find the first '{' and last '}'
+        # 1. Try finding outermost braces using a counter (robust to nested braces)
+        # This is safer than regex for nested structures
+        start_idx = text.find('{')
+        if start_idx != -1:
+            open_braces = 0
+            end_idx = -1
+            for i in range(start_idx, len(text)):
+                if text[i] == '{':
+                    open_braces += 1
+                elif text[i] == '}':
+                    open_braces -= 1
+                    if open_braces == 0:
+                        end_idx = i
+                        break
+            
+            if end_idx != -1:
+                potential_json = text[start_idx:end_idx+1]
+                # Try to fix common trailing comma issue
+                potential_json_fixed = re.sub(r',\s*}', '}', potential_json)
+                try:
+                    return json.loads(potential_json)
+                except:
+                    try:
+                        return json.loads(potential_json_fixed)
+                    except:
+                        pass
+
+        # 2. Fallback: Simple first '{' and last '}'
         start_idx = text.find('{')
         end_idx = text.rfind('}')
         if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
@@ -346,7 +383,7 @@ class AgentManager:
             except:
                 pass
 
-        # Try direct load
+        # 3. Try direct load (if clean)
         try:
             return json.loads(text)
         except:
@@ -404,6 +441,13 @@ STRICTLY JSON ONLY. NO MARKDOWN. NO EXPLANATIONS.
 START YOUR RESPONSE DIRECTLY WITH "{{".
 KEEP REASONING SHORT (<20 words).
 
+Example Output:
+{{
+  "reasoning": "High demand in Z1 and Z2, shifting capacity to balance load.",
+  "zone_probs": {{"Z1": 0.2, "Z2": 0.2, "Z3": 0.1, "Z4": 0.1, "Z5": 0.1, "Z6": 0.1, "Z7": 0.05, "Z8": 0.05, "Z9": 0.05, "Z10": 0.05}},
+  "strategy_probs": {{"aggressive": 0.4, "normal": 0.4, "relaxed": 0.2}}
+}}
+
 Format:
 {{
   "reasoning": "Observed high demand in Z1, shifting capacity...",
@@ -412,6 +456,10 @@ Format:
 }}
 """
         response = get_llm_response(self.model, self.tokenizer, prompt)
+        
+        # Log raw response for debugging
+        print(f"DEBUG: Raw LLM Response: {response[:200]}...") 
+        
         for i in range(4):
             data = self._extract_json(response)
             if data:

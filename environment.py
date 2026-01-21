@@ -20,18 +20,27 @@ class Environment:
         }
         
     def step(self, strategies):
-        """
-        strategies: dict mapping rider_id to {'zone': 'Z1'...'Z10', 'strategy': '...'}
-        """
-        self.day += 1
-        if self.day <= 10:
-            demand_multiplier = 0.9 + 0.03 * self.day
-        elif self.day <= 20:
-            demand_multiplier = 1.2 - 0.01 * (self.day - 10)
+        # Apply Boom-Bust Demand Curve
+        # Day 1-3: Demand Rise (1.0 -> 1.6) -> "Boom"
+        # Day 4-7: Demand Fall (1.6 -> 1.0) -> "Bust"
+        demand_multiplier = 1.0
+        if self.day < 3:
+            demand_multiplier = 1.0 + (self.day * 0.2) # 1.0, 1.2, 1.4
         else:
-            demand_multiplier = 1.1 - 0.03 * (self.day - 20)
-        demand_multiplier = max(0.7, min(1.3, demand_multiplier))
+            # Day 3: 1.6
+            # Day 4: 1.45
+            # Day 5: 1.30
+            # ...
+            demand_multiplier = 1.6 - ((self.day - 3) * 0.15)
+            demand_multiplier = max(0.8, demand_multiplier) # Don't go too low
+            
+        print(f"DEBUG: Day {self.day+1} Demand Multiplier: {demand_multiplier:.2f}")
+
+        self.day += 1
         daily_total_demand = max(0, np.random.normal(self.base_demand * demand_multiplier, 15))
+
+        results = {}
+        daily_demand_met = 0
         
         # 1. Group riders by Zone
         zone_riders = {z: [] for z in self.zones.keys()}
@@ -43,21 +52,6 @@ class Environment:
                 'wanted_active': 7.0 if dec['strategy'] == 'aggressive' else 5.0 if dec['strategy'] == 'normal' else 4.0
             })
             
-        results = {}
-        
-        total_wanted_all = 0
-        for z_name, riders in zone_riders.items():
-            for r in riders:
-                total_wanted_all += r['wanted_active']
-        global_ratio = total_wanted_all / (daily_total_demand + 1e-5)
-        platform_factor = 1.0
-        if global_ratio > 1.0:
-            platform_factor = 1.05 / (global_ratio ** 1.35)
-        time_factor = 1.0
-        if self.day > 12:
-            time_factor = max(0.75, 1.0 - 0.02 * (self.day - 12))
-        platform_factor = max(0.3, min(1.0, platform_factor * time_factor))
-        
         # 2. Process each Zone
         for z_name, riders in zone_riders.items():
             if not riders:
@@ -66,42 +60,13 @@ class Environment:
             # Zone Demand (in hours of delivery work available)
             z_demand = daily_total_demand * self.zones[z_name]['demand_ratio']
             
-            # Calculate Weights
-            total_weight = 0
-            for r in riders:
-                s = r['strategy']
-                if s == 'aggressive': w = 10.0
-                elif s == 'normal': w = 1.0
-                else: w = 0.1
-                
-                # Add noise
-                r['weight'] = w * np.random.uniform(0.9, 1.1)
-                total_weight += r['weight']
-            
-            # Unit Value (Income potential per weight unit)
-            unit_value = z_demand / total_weight if total_weight > 0 else 0
-            
             # Crowding Factor for Wait Time
-            # Assume optimal density is 50 riders for 400h demand? 
-            # Let's say: Wait Time increases with Rider/Demand ratio.
-            # If Demand is high and Riders low -> Wait is low.
-            # If Demand is fixed and Riders high -> Wait is high.
-            
-            # Base Wait: 0.5 hours (transition, breaks)
-            # Crowding Penalty: (N_Riders / z_demand) * Constant
-            # e.g. 100 riders / 320h = 0.3. 
-            # If 100 riders / 80h = 1.25.
-            
             # Involution Tuning: Make Wait Time explode more dramatically with crowding
             crowding_ratio = len(riders) / (z_demand + 1e-5)
-            # Was: wait_penalty_factor = 30.0 + (self.day * 0.6)
-            # Now: Make it quadratic or steeper
             wait_penalty_factor = 50.0 + (self.day * 1.5) 
-            
             avg_wait_time = 0.5 + (crowding_ratio ** 1.5 * wait_penalty_factor)
             
             # Dynamic Pricing (Involution):
-            # Calculate Supply/Demand Ratio
             total_wanted_hours = sum(r['wanted_active'] for r in riders)
             supply_demand_ratio = total_wanted_hours / (z_demand + 1e-5)
             
@@ -111,25 +76,35 @@ class Environment:
             # Involution: Price drops faster if supply is high
             if supply_demand_ratio > 1.0:
                 unit_price = (1.0 / supply_demand_ratio) ** 2.0 # Steeper drop
-            unit_price = unit_price * platform_factor
+            # unit_price = unit_price * platform_factor # Removed old platform_factor logic to simplify
+            
+            # Calculate Weights
+            total_weight = 0
+            for r in riders:
+                s = r['strategy']
+                if s == 'aggressive': w = 10.0
+                elif s == 'normal': w = 1.0
+                else: w = 0.1
+                r['weight'] = w * np.random.uniform(0.9, 1.1)
+                total_weight += r['weight']
+            
+            # Unit Value (Income potential per weight unit)
+            # This logic is a bit weird. Let's fix it.
+            # Total Active Hours available = min(Total Wanted, z_demand)
+            total_active_available = min(total_wanted_hours, z_demand)
             
             for r in riders:
                 # 1. Allocate Income (Active Work Hours)
-                raw_active = unit_value * r['weight']
-                active_hours = min(raw_active, r['wanted_active'])
+                # Share of active hours based on weight
+                share = r['weight'] / total_weight if total_weight > 0 else 0
+                active_hours = total_active_available * share
                 
                 # Income is proportional to Active Hours * Unit Price
-                income = active_hours * unit_price
+                # Scale factor to make numbers look like currency (e.g. $10/hr base)
+                income = active_hours * unit_price * 20.0 
                 
                 # 2. Calculate Wait Time
-                # Aggressive riders might wait LONGER to get those orders?
-                # Or maybe wait time is shared. Let's keep it shared + noise.
                 my_wait = avg_wait_time * np.random.uniform(0.8, 1.2)
-                
-                # If you got very little work, you probably spent ALL time waiting/idling.
-                # "Part of waiting is not counted as work"?
-                # User said: "Waiting for orders ... need to increase work hours"
-                # So Total Hours = Active + Wait.
                 
                 total_hours = active_hours + my_wait
                 
@@ -141,12 +116,6 @@ class Environment:
                     'zone': z_name,
                     'strategy': r['strategy']
                 }
+                daily_demand_met += active_hours
                 
         return results, daily_total_demand
-        
-        # Fill missing
-        for rid in strategies.keys():
-            if rid not in results:
-                results[rid] = {'hours': 0, 'strategy': strategies[rid], 'wanted': 0}
-                
-        return results, daily_demand
